@@ -1,44 +1,240 @@
 name: Fork Sync
 
+# 每月 1 号同步一次上游 huangxd-/danmu_api
+# 注意：GitHub Actions 的 cron 使用 UTC 时区，UTC 00:00 = 北京时间 08:00
+on:
+    schedule:
+        - cron: "0 0 1 * *"  # 每月 1 号 UTC 00:00（北京时间 08:00）
+    workflow_dispatch:  # 允许手动触发
+
 permissions:
     contents: write
 
-on:
-    schedule:
-        - cron: "0 0 * * *"  # 每天午夜执行
-    workflow_dispatch:  # 允许手动触发
+# 防止两次同步同时运行、互相覆盖
+concurrency:
+    group: fork-sync
+    cancel-in-progress: false
 
 jobs:
     sync_with_upstream:
         name: Sync with Upstream
         runs-on: ubuntu-latest
+        timeout-minutes: 20
         if: ${{ github.event.repository.fork }}
+
+        env:
+            UPSTREAM_REPO: huangxd-/danmu_api
+            UPSTREAM_BRANCH: main
+            TARGET_BRANCH: main
+            # 推荐配置 secrets.SYNC_TOKEN（解决偶发失败的关键）：
+            #   经典 PAT，勾选 repo + workflow 权限；
+            #   或 fine-grained PAT，勾选 Contents: Read and write、Workflows: Read and write。
+            # 未配置时退回 GITHUB_TOKEN —— 它没有 workflows 权限，上游一旦改动
+            # .github/workflows/ 下的文件，推送就会被拒绝。脚本会自动跳过这部分并告警，
+            # 保证代码仍然同步成功（日志/Summary 里会提示去配置 SYNC_TOKEN）。
+            SYNC_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
 
         steps:
             - name: Checkout target repo
               uses: actions/checkout@v5
               with:
-                token: ${{ secrets.GITHUB_TOKEN }}
+                  ref: main
+                  fetch-depth: 0
+                  token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+                  persist-credentials: false
 
-            - name: Sync Upstream
-              uses: aormsby/Fork-Sync-With-Upstream-action@v3.4.3
-              with:
-                  target_repo_token: ${{ secrets.GITHUB_TOKEN }}
-                  upstream_sync_repo: huangxd-/danmu_api
-                  upstream_sync_branch: main
-                  target_sync_branch: main
-                  test_mode: false
+            - name: Sync upstream
+              shell: bash
+              run: |
+                  set -u
+                  set -o pipefail 2>/dev/null || true
 
-            - name: Check for new commits
-              if: success()
-              run: echo "Sync completed successfully"
+                  UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/${UPSTREAM_REPO}.git}"
+                  TARGET_URL="${TARGET_URL:-https://x-access-token:${SYNC_TOKEN:-}@github.com/${GITHUB_REPOSITORY}.git}"
+                  UPSTREAM_REF="refs/remotes/upstream/${UPSTREAM_BRANCH}"
+                  # 这些文件以 fork 自己的版本为准，不被上游覆盖
+                  KEEP_FILES=".github/workflows/sync_fork.yml"
+                  SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
 
-            - name: Check for Failure
+                  log() { printf '\n==> %s\n' "$*"; }
+
+                  # 带退避的重试：网络抖动、上游 5xx 等临时故障不再直接失败
+                  retry() {
+                      tries="$1"; shift
+                      n=1
+                      until "$@"; do
+                          if [ "$n" -ge "$tries" ]; then
+                              log "命令连续失败 ${tries} 次：$*"
+                              return 1
+                          fi
+                          delay=$(( n * 15 ))
+                          log "第 ${n} 次失败，${delay}s 后重试：$*"
+                          sleep "$delay"
+                          n=$(( n + 1 ))
+                      done
+                  }
+
+                  fetch_upstream() {
+                      git fetch --no-tags --prune "$UPSTREAM_URL" \
+                          "+refs/heads/${UPSTREAM_BRANCH}:${UPSTREAM_REF}"
+                  }
+
+                  # 合并后把 fork 自有文件还原，避免被上游同名文件覆盖
+                  keep_local_files() {
+                      base="$1"
+                      changed=0
+                      for f in $KEEP_FILES; do
+                          if git cat-file -e "${base}:${f}" 2>/dev/null; then
+                              git checkout "$base" -- "$f"
+                              changed=1
+                          fi
+                      done
+                      if [ "$changed" -eq 1 ] && ! git diff --cached --quiet; then
+                          log "保留 fork 自有版本：${KEEP_FILES}"
+                          git commit --amend --no-edit >/dev/null
+                      fi
+                  }
+
+                  merge_upstream() {
+                      base="$1"
+                      msg="chore(sync): merge upstream ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}"
+                      if git merge --no-edit -m "$msg" "$UPSTREAM_REF"; then
+                          keep_local_files "$base"
+                          return 0
+                      fi
+                      log "合并出现冲突，改为以上游为准重新合并"
+                      git merge --abort >/dev/null 2>&1 || true
+                      if git merge --no-edit -X theirs -m "$msg" "$UPSTREAM_REF"; then
+                          keep_local_files "$base"
+                          return 0
+                      fi
+                      log "仍有冲突，逐个文件取上游版本"
+                      git diff --name-only --diff-filter=U | while IFS= read -r f; do
+                          [ -z "$f" ] && continue
+                          if git cat-file -e ":3:${f}" 2>/dev/null; then
+                              git checkout --theirs -- "$f" && git add -- "$f"
+                          else
+                              git rm -q -f -- "$f" || true
+                          fi
+                      done
+                      if ! git commit --no-edit -m "$msg"; then
+                          log "无法完成合并提交"
+                          return 1
+                      fi
+                      keep_local_files "$base"
+                      return 0
+                  }
+
+                  WORKFLOWS_STRIPPED=0
+                  # GITHUB_TOKEN 没有 workflows 权限时，把 .github/workflows 还原到同步前状态再推
+                  strip_workflows() {
+                      base=$(git rev-parse "HEAD^1")
+                      log "token 缺少 workflows 权限，跳过 .github/workflows 的上游改动"
+                      git rm -r -q -f --ignore-unmatch .github/workflows >/dev/null 2>&1 || true
+                      if git cat-file -e "${base}:.github/workflows" 2>/dev/null; then
+                          git checkout "$base" -- .github/workflows
+                      fi
+                      git add -A -- .github/workflows >/dev/null 2>&1 || true
+                      if git diff --cached --quiet; then
+                          log ".github/workflows 没有实际改动，无法绕过权限限制"
+                          return 1
+                      fi
+                      git commit --amend --no-edit >/dev/null
+                      # 上游只改了 workflow：降级后没有可推送的内容，回退即可
+                      if git diff --quiet "HEAD^1" "HEAD"; then
+                          log "除 .github/workflows 外没有其他改动，无需推送"
+                          git reset --hard "HEAD^1" >/dev/null
+                      fi
+                      return 0
+                  }
+
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  git remote set-url origin "$TARGET_URL"
+
+                  log "同步 ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} -> ${GITHUB_REPOSITORY}@${TARGET_BRANCH}"
+
+                  # 先把本地对齐到远端，避免非快进推送
+                  retry 3 git fetch --no-tags origin \
+                      "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}" || exit 1
+                  git reset --hard "refs/remotes/origin/${TARGET_BRANCH}" >/dev/null
+
+                  retry 4 fetch_upstream || exit 1
+
+                  NEW_COMMITS=$(git rev-list --count "HEAD..${UPSTREAM_REF}")
+                  log "上游新增提交：${NEW_COMMITS} 个"
+                  if [ "$NEW_COMMITS" -eq 0 ]; then
+                      log "已是最新，无需同步"
+                      echo "### Fork Sync：已是最新，无需同步" >> "$SUMMARY"
+                      exit 0
+                  fi
+
+                  PRE_SYNC_SHA=$(git rev-parse HEAD)
+                  merge_upstream "$PRE_SYNC_SHA" || { echo "::error::合并上游失败"; exit 1; }
+
+                  PUSH_LOG="$(mktemp)"
+                  PUSHED=0
+                  attempt=0
+                  while [ "$attempt" -lt 5 ]; do
+                      attempt=$(( attempt + 1 ))
+                      if git push origin "HEAD:${TARGET_BRANCH}" >"$PUSH_LOG" 2>&1; then
+                          cat "$PUSH_LOG"
+                          PUSHED=1
+                          break
+                      fi
+                      cat "$PUSH_LOG"
+
+                      if grep -qiE 'workflow.*(permission|scope)' "$PUSH_LOG"; then
+                          if [ "$WORKFLOWS_STRIPPED" -eq 1 ] || ! strip_workflows; then
+                              echo "::error::推送被拒绝：token 没有 workflows 权限。请添加 secrets.SYNC_TOKEN（PAT，勾选 repo + workflow）后重跑。"
+                              exit 1
+                          fi
+                          WORKFLOWS_STRIPPED=1
+                          continue
+                      fi
+
+                      if grep -qiE 'non-fast-forward|fetch first|stale info|\[rejected\]' "$PUSH_LOG"; then
+                          log "远端有新提交，重新对齐后重试"
+                          retry 3 git fetch --no-tags origin \
+                              "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}" || exit 1
+                          if ! git merge --no-edit "refs/remotes/origin/${TARGET_BRANCH}"; then
+                              git merge --abort >/dev/null 2>&1 || true
+                              echo "::error::与远端 ${TARGET_BRANCH} 合并失败"
+                              exit 1
+                          fi
+                          continue
+                      fi
+
+                      log "第 ${attempt} 次推送失败，稍后重试"
+                      sleep $(( attempt * 15 ))
+                  done
+
+                  if [ "$PUSHED" -ne 1 ]; then
+                      echo "::error::推送同步结果失败，请查看日志"
+                      exit 1
+                  fi
+
+                  log "同步完成"
+                  {
+                      echo "### Fork Sync 完成"
+                      echo ""
+                      echo "- 上游：\`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\`"
+                      echo "- 新增提交：${NEW_COMMITS}"
+                      echo "- 保留 fork 自有文件：\`${KEEP_FILES}\`"
+                      if [ "$WORKFLOWS_STRIPPED" -eq 1 ]; then
+                          echo "- ⚠️ 当前 token 缺少 workflows 权限，已跳过 \`.github/workflows/\` 的上游改动；建议配置 \`secrets.SYNC_TOKEN\`（PAT，勾选 repo + workflow）"
+                      fi
+                  } >> "$SUMMARY"
+
+            - name: Report failure
               if: failure()
               run: |
-                  echo "[Error] Sync failed. This might be due to:"
-                  echo "1. Changes in the upstream workflow file"
-                  echo "2. Merge conflicts that need manual resolution"
-                  echo "3. Network issues"
-                  echo "Please check the logs and consider manual sync if needed."
-                  exit 1
+                  echo "::error::上游同步失败，请查看上面的日志。"
+                  {
+                    echo "### Fork Sync 失败"
+                    echo ""
+                    echo "常见原因与处理："
+                    echo "1. token 缺少 workflows 权限 —— 添加 secrets.SYNC_TOKEN（PAT，勾选 repo + workflow）"
+                    echo "2. 合并冲突无法自动解决 —— 本地手动 merge 后推送"
+                    echo "3. 网络或上游临时故障 —— 直接重新运行本工作流（已内置重试）"
+                  } >> "$GITHUB_STEP_SUMMARY"
